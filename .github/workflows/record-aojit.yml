@@ -37,9 +37,9 @@ on:
         type: boolean
         default: true
       npm:
-        description: "Install the npm packages the node workload starts (slow, only for node)"
+        description: "Install all required npm workload dependencies (required for node)"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -272,6 +272,33 @@ jobs:
             "$PWD/deps/ish/build-arm64-jit/ish" \
             "$PWD/deps/resources/alpine-realfs"
 
+      - name: Prepare complete workload dependencies and isolated SSH server
+        working-directory: src
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          ISH="$PWD/deps/ish/build-arm64-jit/ish"
+          R="$PWD/deps/resources/alpine-realfs"
+          mkdir -p out
+          # images.json declares python-pptx separately from apk; install it.
+          "$ISH" -r "$R" python3 -m pip install --break-system-packages python-pptx
+          "$ISH" -r "$R" /sbin/apk add openssh-server openssh-sftp-server
+          "$ISH" -r "$R" /bin/sh -ec 'mkdir -p /root/.ssh; chmod 700 /root/.ssh; ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519; ssh-keygen -q -t rsa -b 2048 -N "" -f /root/.ssh/id_rsa; sed -i "s/^root:[^:]*:/root::/" /etc/shadow'
+          cat "$R/root/.ssh/id_ed25519.pub" "$R/root/.ssh/id_rsa.pub" > /tmp/aojit-client-public-keys
+          # sshd requires root ownership: only the server runs in a separate fakefs.
+          tar --uid 0 --gid 0 -czf /tmp/aojit-ssh-rootfs.tar.gz -C "$R" .
+          SR="$PWD/deps/resources/aojit-ssh-fakefs"
+          deps/ish/build-arm64-jit/tools/fakefsify /tmp/aojit-ssh-rootfs.tar.gz "$SR"
+          "$ISH" -f "$SR" /bin/sh /tmp/aojit/ssh/server.sh 2222 < /tmp/aojit-client-public-keys > out/sshd.log 2>&1 &
+          ready=0
+          for attempt in $(seq 1 30); do
+            if "$ISH" -r "$R" ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=1 root@127.0.0.1 true; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" = 1 || { cat out/sshd.log; exit 1; }
+          # Shared TLS ports and training outputs prohibit parallel pyext/ssh jobs.
+          echo 'JOBS=1' >> "$GITHUB_ENV"
+
       - name: Record the images
         working-directory: src
         # A workload that waits for a file that never appears (tls_run.sh does
@@ -279,11 +306,19 @@ jobs:
         # the 6 h job limit; fail fast instead.
         timeout-minutes: 40
         run: |
+          set -euo pipefail
           mkdir -p out
-          ./deps/ish/benchmark/aojit/record_images.sh \
-            "$PWD/deps/ish/build-arm64-jit/ish" \
-            "$PWD/deps/resources/alpine-realfs" \
-            "$PWD/out" $MODULES
+          ./deps/ish/benchmark/aojit/record_images.sh "$PWD/deps/ish/build-arm64-jit/ish" "$PWD/deps/resources/alpine-realfs" "$PWD/out" $MODULES
+          # Upstream background wait/pipelines can conceal individual failures.
+          failed=0
+          for module in $MODULES; do
+            if ! test -s "out/aot_${module}.S" || ! test -s "out/aot_${module}_ios.o"; then
+              echo "::error::Missing image or object: $module"
+              cat "out/rec/$module.jsonl.log" || true
+              failed=1
+            fi
+          done
+          test "$failed" = 0
 
       - name: Record the PCRE2 image (absent from images.json)
         working-directory: src
@@ -364,11 +399,11 @@ jobs:
             "$GITHUB_WORKSPACE/versions.txt"
           python3 "$GITHUB_WORKSPACE/scripts/catalog-sync.py" \
             --manifest out/aot-manifest.json \
-            --swift src/ios/Views/Rootfs/AOJITSettingsView.swift \
+            --swift src/ios/Agent/ISH/AOJITCatalog.swift \
             --versions "$GITHUB_WORKSPACE/versions.txt" \
-            --out out/AOJITSettingsView.patched.swift \
+            --out out/AOJITCatalog.patched.swift \
             --report out/catalog-report.md
-          grep -c 'AOJITImage(' out/AOJITSettingsView.patched.swift
+          test "$(grep -c 'AOJITImage(' out/AOJITCatalog.patched.swift)" -eq 25
 
       - name: Fail-closed check (catalog <-> images)
         working-directory: src
@@ -380,7 +415,7 @@ jobs:
           # instead of shipping a catalog that claims more than the images do.
           python3 "$GITHUB_WORKSPACE/scripts/verify-aojit.py" \
             --manifest out/aot-manifest.json \
-            --swift out/AOJITSettingsView.patched.swift \
+            --swift out/AOJITCatalog.patched.swift \
             --catalog-sync "$GITHUB_WORKSPACE/scripts/catalog-sync.py" \
             --versions "$GITHUB_WORKSPACE/versions.txt" \
             --expect-abi "$ABI" | tee out/verify.txt
@@ -411,7 +446,7 @@ jobs:
             echo "## Use"
             echo
             echo "1. \`libish_aot.a\` -> \`deps/aot/libish_aot.a\` (replaces the official archive)."
-            echo "2. \`AOJITSettingsView.patched.swift\` -> \`src/ios/Views/Rootfs/AOJITSettingsView.swift\`."
+            echo "2. \`AOJITCatalog.patched.swift\` -> \`src/ios/Agent/ISH/AOJITCatalog.swift\`."
             echo "3. Build libish with \`-Djit=true -Djit_emit=false\` and link the archive with \`-force_load\` (the Minis target already does this)."
             echo
             echo "## Why both files are needed"
@@ -427,7 +462,7 @@ jobs:
         with:
           name: aojit-catalog-${{ inputs.ref }}-run${{ github.run_number }}
           path: |
-            src/out/AOJITSettingsView.patched.swift
+            src/out/AOJITCatalog.patched.swift
             src/out/catalog-report.md
             src/out/verify.txt
             src/out/INTEGRATION.md
@@ -466,4 +501,15 @@ jobs:
             src/out/aot_*.S
             src/out/aot_*_ios.o
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload workload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aojit-diagnostics-${{ inputs.ref }}-run${{ github.run_number }}
+          path: |
+            src/out/rec/*.log
+            src/out/sshd.log
+          if-no-files-found: warn
           retention-days: 14
