@@ -3,7 +3,7 @@ name: Record AOJIT images
 # Records OpenMinis AOJIT images on a GitHub-hosted arm64 macOS runner.
 # Free and unlimited for public repositories.
 #
-# Pipeline (verified against OpenMinis 1.15, deps/ish @0fd17a1):
+# Pipeline re-adapted to OpenMinis 1.16 / iSH @8a61cd5, code version 10:
 #   JIT CLI ish -> Alpine 3.21 fakefs rootfs -> apk packages -> suite -> record -> .S/.o
 #
 # The images are tied to (a) the abi of the ish that recorded them and
@@ -13,8 +13,16 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "OpenMinis tag/branch/commit to record against (1.15 -> abi 1f3bb5a0)"
-        default: "1.15"
+        description: "Recording label only; source and iSH are pinned separately"
+        default: "ish-8a61cd5"
+        required: true
+      openminis_commit:
+        description: "Exact OpenMinis source SHA"
+        default: "91901db77349579890c2449d607a19e93caf5274"
+        required: true
+      ish_commit:
+        description: "Exact new iSH SHA, JIT code version 10"
+        default: "8a61cd5d3a6e226d6a56cfd556123b8658225f69"
         required: true
       modules:
         description: "images.json keys, space separated (pcre2 is always recorded separately)"
@@ -52,6 +60,9 @@ jobs:
       JOBS: ${{ inputs.jobs }}
       IOS: ${{ inputs.ios && '1' || '0' }}
       MODULES: ${{ inputs.modules }}
+      OPENMINIS_COMMIT: ${{ inputs.openminis_commit }}
+      ISH_COMMIT: ${{ inputs.ish_commit }}
+      RECORDING_LABEL: ${{ inputs.ref }}
 
     steps:
       # The catalog patcher and the fail-closed verifier live in this repo;
@@ -84,13 +95,24 @@ jobs:
           python3 -m pip install --user tqdm 2>/dev/null \
             || python3 -m pip install --user --break-system-packages tqdm
 
-      - name: Clone OpenMinis at the pinned ref
+      - name: Fetch and verify exact source commits
         run: |
-          git clone --depth 1 --branch "${{ inputs.ref }}" \
-            --recurse-submodules --shallow-submodules \
-            https://github.com/OpenMinis/OpenMinis.git src
-          echo "--- submodule commits (store these next to the images) ---"
-          git -C src submodule status
+          set -euo pipefail
+          [[ "$OPENMINIS_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$ISH_COMMIT" == "8a61cd5d3a6e226d6a56cfd556123b8658225f69" ]]
+          [[ "$JOBS" =~ ^[1-4]$ ]]
+          git init src
+          git -C src remote add origin https://github.com/OpenMinis/OpenMinis.git
+          git -C src fetch --depth 1 origin "$OPENMINIS_COMMIT"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$OPENMINIS_COMMIT"
+          git -C src submodule update --init --depth 1 deps/ish
+          test "$(git -C src/deps/ish rev-parse HEAD)" = "$ISH_COMMIT"
+          git -C src/deps/ish submodule update --init --depth 1
+          git -C src submodule status > source-commits.txt
+          git -C src/deps/ish submodule status >> source-commits.txt
+          shasum -a 256 src/deps/ish/asbestos/guest-arm64/jit.c src/deps/ish/tools/jit_aot/gen.py > emitter-inputs.sha256
+          grep -q '^#define JIT_CODE_VERSION 10$' src/deps/ish/asbestos/guest-arm64/jit.c
 
       - name: Patch kernel/uname.c (fortify-safe copies)
         working-directory: src/deps/ish
@@ -160,10 +182,15 @@ jobs:
           ABI=$(ISH_JIT_PIC=1 "$ISH" -r "$R" /bin/cat /proc/ish/jit | grep -o 'abi [0-9a-f]*' | cut -d' ' -f2)
           echo "recording abi: $ABI"
           echo "ABI=$ABI" >> "$GITHUB_ENV"
-          if [ "$ABI" != "1f3bb5a0" ]; then
-            echo "::error::abi is $ABI, but Minis 1.15 expects 1f3bb5a0. Every image would be rejected by the app."
-            exit 1
-          fi
+          [[ "$ABI" =~ ^[0-9a-f]{8}$ ]] || { echo "::error::Missing or malformed recording ABI"; exit 1; }
+          [ "$ABI" != "1f3bb5a0" ] || { echo "::error::Old ABI rejected; wrong emitter source"; exit 1; }
+          {
+            echo "openminis_commit=$OPENMINIS_COMMIT"
+            echo "ish_commit=$ISH_COMMIT"
+            echo "jit_code_version=10"
+            echo "abi=$ABI"
+            echo "pic=1"
+          } > "$GITHUB_WORKSPACE/recording-source.txt"
 
       - name: Probe the Alpine archive for the versions the catalog pins
         run: |
@@ -305,9 +332,9 @@ jobs:
           echo "### manifest"
           cat out/aot-manifest.json
           {
-            echo "### AOJIT images for \`${{ inputs.ref }}\`"
+            echo "### AOJIT images for \`${RECORDING_LABEL}\`"
             echo
-            echo "- abi: \`${ABI}\` (Minis 1.15 expects \`1f3bb5a0\`)"
+            echo "- abi: \`${ABI}\` (new code-version-10 emitter)"
             echo "- ish submodule: \`$(git -C deps/ish rev-parse HEAD)\`"
             echo "- archive repo: \`${ARCHIVE:-no}\`"
             echo
@@ -374,7 +401,7 @@ jobs:
             }
           fi
           {
-            echo "# AOJIT images for ${{ inputs.ref }} (run ${{ github.run_number }})"
+            echo "# AOJIT images for ${RECORDING_LABEL} (run ${{ github.run_number }})"
             echo
             echo "- abi: \`$ABI\` (the app's kernel must report the same abi)"
             echo "- ish submodule: \`$(git -C deps/ish rev-parse HEAD)\`"
@@ -406,6 +433,20 @@ jobs:
             src/out/INTEGRATION.md
             src/out/libish_aot.a
             versions.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload source provenance and raw recordings
+        uses: actions/upload-artifact@v4
+        with:
+          name: aojit-provenance-${{ inputs.ref }}-run${{ github.run_number }}
+          path: |
+            source-commits.txt
+            emitter-inputs.sha256
+            recording-source.txt
+            versions.txt
+            src/out/rec/*.jsonl
+            src/deps/resources/alpine-realfs/lib/apk/db/installed
           if-no-files-found: error
           retention-days: 14
 
