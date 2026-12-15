@@ -286,11 +286,36 @@ jobs:
           "$ISH" -r "$R" /bin/sh -ec 'mkdir -p /root/.ssh; chmod 700 /root/.ssh; ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519; ssh-keygen -q -t rsa -b 2048 -N "" -f /root/.ssh/id_rsa; sed -i "s/^root:[^:]*:/root::/" /etc/shadow'
           cat "$R/root/.ssh/id_ed25519.pub" "$R/root/.ssh/id_rsa.pub" > /tmp/aojit-client-public-keys
           # sshd requires root ownership: only the server runs in a separate fakefs.
-          tar --uid 0 --gid 0 -czf /tmp/aojit-ssh-rootfs.tar.gz -C "$R" .
+          # macOS libarchive rejects a PAX linkpath that is not valid UTF-8.
+          # Linux filesystems permit arbitrary symlink target bytes. The SSH
+          # server does not depend on those exceptional links, so omit only
+          # links the host fakefs importer cannot represent; leave the recorder
+          # rootfs itself untouched.
+          python3 - "$R" /tmp/aojit-ssh-rootfs.tar.gz <<'PY'
+          import os, subprocess, sys
+          root, archive = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
+          bad = []
+          for base, dirs, files in os.walk(root):
+              for name in dirs + files:
+                  path = os.path.join(base, name)
+                  if not os.path.islink(path):
+                      continue
+                  target = os.readlink(path)
+                  rel = os.path.relpath(path, root)
+                  try:
+                      rel.decode("utf-8", "strict")
+                      target.decode("utf-8", "strict")
+                  except UnicodeDecodeError:
+                      bad.append(rel)
+          for rel in bad:
+              print("excluding non-UTF8 symlink from SSH-only fakefs:", repr(rel))
+          cmd = [b"tar", b"--uid", b"0", b"--gid", b"0", b"-czf", archive]
+          cmd += [b"--exclude=./" + rel for rel in bad]
+          cmd += [b"-C", root, b"."]
+          subprocess.run(cmd, check=True)
+          print("SSH fakefs archive ready; excluded links:", len(bad))
+          PY
           SR="$PWD/deps/resources/aojit-ssh-fakefs"
-          # fakefsify/libarchive asks the process locale to convert tar symlink
-          # targets. The macOS runner may inherit the C locale, which rejects
-          # UTF-8 linkpath metadata; force an installed UTF-8 locale explicitly.
           export LC_ALL=en_US.UTF-8
           locale
           deps/ish/build-arm64-jit/tools/fakefsify /tmp/aojit-ssh-rootfs.tar.gz "$SR"
