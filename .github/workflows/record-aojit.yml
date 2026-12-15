@@ -163,7 +163,6 @@ jobs:
           p.write_text(s.replace(main, init, 1))
           print("fakefsify now honors LC_CTYPE from the host environment")
           PY
-          rg -n -C 2 'setlocale|locale.h' tools/fakefsify.c
 
       - name: Build the CLI iSH (JIT, run-time translation)
         working-directory: src/deps/ish
