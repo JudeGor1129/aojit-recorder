@@ -141,6 +141,30 @@ jobs:
           PY
           sed -n '18,34p' kernel/uname.c
 
+      - name: Initialize fakefsify UTF-8 locale conversion
+        working-directory: src/deps/ish
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tools/fakefsify.c")
+          s = p.read_text()
+          include = "#include <libgen.h>\n"
+          if s.count(include) != 1:
+              raise SystemExit("fakefsify locale include anchor drifted")
+          s = s.replace(include, include + "#include <locale.h>\n", 1)
+          main = "int main(int argc, const char *argv[]) {\n"
+          init = main + '''    if (!setlocale(LC_CTYPE, "")) {
+                  fprintf(stderr, "cannot initialize host locale for fakefsify\\n");
+                  return 1;
+              }
+          '''
+          if s.count(main) != 1:
+              raise SystemExit("fakefsify main anchor drifted")
+          p.write_text(s.replace(main, init, 1))
+          print("fakefsify now honors LC_CTYPE from the host environment")
+          PY
+          rg -n -C 2 'setlocale|locale.h' tools/fakefsify.c
+
       - name: Build the CLI iSH (JIT, run-time translation)
         working-directory: src/deps/ish
         run: |
@@ -314,6 +338,7 @@ jobs:
           cmd += [b"-C", root, b"."]
           subprocess.run(cmd, check=True)
           print("SSH fakefs archive ready; excluded links:", len(bad))
+          PY
           cp /tmp/aojit-ssh-rootfs.tar.gz out/aojit-ssh-rootfs.tar.gz
           SR="$PWD/deps/resources/aojit-ssh-fakefs"
           export LC_ALL=en_US.UTF-8
