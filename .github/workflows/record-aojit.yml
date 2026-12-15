@@ -314,7 +314,7 @@ jobs:
           cmd += [b"-C", root, b"."]
           subprocess.run(cmd, check=True)
           print("SSH fakefs archive ready; excluded links:", len(bad))
-          PY
+          cp /tmp/aojit-ssh-rootfs.tar.gz out/aojit-ssh-rootfs.tar.gz
           SR="$PWD/deps/resources/aojit-ssh-fakefs"
           export LC_ALL=en_US.UTF-8
           locale
@@ -532,6 +532,16 @@ jobs:
             src/out/aot_*_ios.o
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload failing SSH fakefs archive for diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aojit-ssh-rootfs-debug-${{ inputs.ref }}-run${{ github.run_number }}
+          path: src/out/aojit-ssh-rootfs.tar.gz
+          if-no-files-found: warn
+          retention-days: 1
+          compression-level: 0
 
       - name: Upload workload diagnostics even on failure
         if: always()
