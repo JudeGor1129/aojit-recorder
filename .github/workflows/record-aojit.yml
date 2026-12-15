@@ -288,6 +288,11 @@ jobs:
           # sshd requires root ownership: only the server runs in a separate fakefs.
           tar --uid 0 --gid 0 -czf /tmp/aojit-ssh-rootfs.tar.gz -C "$R" .
           SR="$PWD/deps/resources/aojit-ssh-fakefs"
+          # fakefsify/libarchive asks the process locale to convert tar symlink
+          # targets. The macOS runner may inherit the C locale, which rejects
+          # UTF-8 linkpath metadata; force an installed UTF-8 locale explicitly.
+          export LC_ALL=en_US.UTF-8
+          locale
           deps/ish/build-arm64-jit/tools/fakefsify /tmp/aojit-ssh-rootfs.tar.gz "$SR"
           "$ISH" -f "$SR" /bin/sh /tmp/aojit/ssh/server.sh 2222 < /tmp/aojit-client-public-keys > out/sshd.log 2>&1 &
           ready=0
