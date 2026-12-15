@@ -292,7 +292,7 @@ jobs:
           "$ISH" -f "$SR" /bin/sh /tmp/aojit/ssh/server.sh 2222 < /tmp/aojit-client-public-keys > out/sshd.log 2>&1 &
           ready=0
           for attempt in $(seq 1 30); do
-            if "$ISH" -r "$R" ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=1 root@127.0.0.1 true; then ready=1; break; fi
+            if "$ISH" -r "$R" /usr/bin/ssh -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=1 root@127.0.0.1 true; then ready=1; break; fi
             sleep 1
           done
           test "$ready" = 1 || { cat out/sshd.log; exit 1; }
